@@ -1,14 +1,15 @@
-# Sheber Telegram Bot v3 — пресеты, логотип, цена, WhatsApp, пакетная обработка
-# pip install python-telegram-bot==21.6 rembg pillow python-dotenv
+# Sheber Telegram Bot v3.1 -- пресеты, логотип, цена, WhatsApp, пакетная обработка + стабильный polling
+# pip install python-telegram-bot==21.6 rembg pillow python-dotenv httpx
 
 import io, os, asyncio
 from PIL import Image, ImageFilter, ImageEnhance
 from rembg import remove
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
+from telegram.request import HTTPXRequest
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-WHATSAPP_PHONE = os.getenv("WHATSAPP_PHONE", "77000000000")  # поменяй на свой
+WHATSAPP_PHONE = os.getenv("WHATSAPP_PHONE", "77000000000")
 
 OUTPUT_SIZE = 1080
 PADDING = 120
@@ -22,7 +23,7 @@ PRESETS = {
 
 user_preset = {}
 user_price = {}
-album_buffer = {}  # media_group_id -> list of file_ids
+album_buffer = {}
 
 def create_gradient_bg(size, top, bottom):
     bg = Image.new("RGB",(size,size),top)
@@ -77,17 +78,15 @@ def preset_kb():
     ])
 
 def order_kb(price=None):
-    text="Хочу заказать"
-    if price:
-        text=f"Заказать за {price} ₸"
     url=f"https://wa.me/{WHATSAPP_PHONE}?text=Здравствуйте! Хочу заказать товар."
-    return InlineKeyboardMarkup([[InlineKeyboardButton("Заказать в WhatsApp",url=url)]])
+    text = f"Заказать за {price} ₸" if price else "Заказать в WhatsApp"
+    return InlineKeyboardMarkup([[InlineKeyboardButton(text,url=url)]])
 
 async def start(update,context):
     uid=update.effective_user.id
     user_preset.setdefault(uid,"dark")
     await update.message.reply_text(
-        "Sheber бот готов!\n\nКоманды:\n/preset — выбрать стиль\n/price 25000 — установить цену\nОтправь 1-10 фото альбомом — обработаю пакетом.",
+        "Sheber бот готов!\n\n/preset -- выбрать стиль\n/price 25000 -- установить цену\nОтправь 1-10 фото альбомом.",
         reply_markup=preset_kb()
     )
 
@@ -118,27 +117,20 @@ async def handle_photo(update,context):
     price=user_price.get(uid)
     msg=update.message
 
-    # Пакетная обработка альбома
     if msg.media_group_id:
         mgid=msg.media_group_id
         album_buffer.setdefault(mgid,[])
         album_buffer[mgid].append(msg)
-        # ждем 1.5 сек чтобы собрать все фото
         await asyncio.sleep(1.5)
-        # обрабатываем только один раз
         if album_buffer[mgid][0].message_id != msg.message_id:
             return
         photos=album_buffer.pop(mgid)[:10]
         await msg.reply_text(f"Обрабатываю альбом из {len(photos)} фото...")
-        results=[]
         for p in photos:
             f=await context.bot.get_file(p.photo[-1].file_id)
             buf=io.BytesIO()
             await f.download_to_memory(buf)
             res=process_image(buf.getvalue(),preset)
-            results.append(res)
-        # отправляем по одному с кнопкой
-        for res in results:
             await context.bot.send_photo(
                 chat_id=msg.chat_id,
                 photo=io.BytesIO(res),
@@ -147,7 +139,6 @@ async def handle_photo(update,context):
             )
         return
 
-    # Одиночное фото
     await msg.reply_text("Обрабатываю...")
     f=await context.bot.get_file(msg.photo[-1].file_id)
     buf=io.BytesIO()
@@ -159,18 +150,32 @@ async def handle_photo(update,context):
         reply_markup=order_kb(price)
     )
 
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+    # Логируем, но не падаем
+    print(f"Ошибка: {context.error}")
+
 def main():
     if not TOKEN:
         print("Установи TELEGRAM_BOT_TOKEN")
         return
-    app=Application.builder().token(TOKEN).build()
+    # Стабильный HTTP клиент для Railway
+    request = HTTPXRequest(
+        connection_pool_size=20,
+        connect_timeout=30.0,
+        read_timeout=30.0,
+        write_timeout=30.0,
+        pool_timeout=30.0,
+    )
+    app = Application.builder().token(TOKEN).request(request).build()
     app.add_handler(CommandHandler("start",start))
     app.add_handler(CommandHandler("preset",preset_cmd))
     app.add_handler(CommandHandler("price",price_cmd))
     app.add_handler(CallbackQueryHandler(preset_cb,pattern="^preset_"))
     app.add_handler(MessageHandler(filters.PHOTO,handle_photo))
-    print("Sheber bot v3 запущен")
-    app.run_polling()
+    app.add_handler(MessageHandler(filters.Document.IMAGE,handle_photo))
+    app.add_error_handler(error_handler)
+    print("Sheber bot v3.1 запущен")
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 if __name__=="__main__":
     main()
