@@ -1,9 +1,7 @@
-# Sheber Telegram Bot v3.1 -- пресеты, логотип, цена, WhatsApp, пакетная обработка + стабильный polling
-# pip install python-telegram-bot==21.6 rembg pillow python-dotenv httpx
-
+# Sheber Telegram Bot v3.2 -- улучшенная обработка без ореолов и смазывания
 import io, os, asyncio
 from PIL import Image, ImageFilter, ImageEnhance
-from rembg import remove
+from rembg import remove, new_session
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import Application, CommandHandler, MessageHandler, CallbackQueryHandler, ContextTypes, filters
 from telegram.request import HTTPXRequest
@@ -12,7 +10,7 @@ TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 WHATSAPP_PHONE = os.getenv("WHATSAPP_PHONE", "77000000000")
 
 OUTPUT_SIZE = 1080
-PADDING = 120
+PADDING = 140
 LOGO_PATH = "logo_sheber.png"
 
 PRESETS = {
@@ -25,6 +23,8 @@ user_preset = {}
 user_price = {}
 album_buffer = {}
 
+REMBG_SESSION = new_session("isnet-general-use")
+
 def create_gradient_bg(size, top, bottom):
     bg = Image.new("RGB",(size,size),top)
     for y in range(size):
@@ -34,39 +34,55 @@ def create_gradient_bg(size, top, bottom):
         b=int(top[2]*(1-a)+bottom[2]*a)
         for x in range(size):
             bg.putpixel((x,y),(r,g,b))
-    return bg.filter(ImageFilter.GaussianBlur(2))
+    return bg.filter(ImageFilter.GaussianBlur(1.5))
 
 def load_logo(opacity=0.9):
     if not os.path.exists(LOGO_PATH): return None
     logo=Image.open(LOGO_PATH).convert("RGBA")
-    logo.thumbnail((220,220), Image.LANCZOS)
+    logo.thumbnail((200,200), Image.LANCZOS)
     alpha=logo.split()[3].point(lambda p:int(p*opacity))
     logo.putalpha(alpha)
     return logo
 
+def clean_cutout(img_bytes):
+    img = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+    cutout = remove(
+        img,
+        session=REMBG_SESSION,
+        alpha_matting=True,
+        alpha_matting_foreground_threshold=240,
+        alpha_matting_background_threshold=10,
+        alpha_matting_erode_size=6
+    )
+    r,g,b,a = cutout.split()
+    a = a.filter(ImageFilter.GaussianBlur(0.7))
+    a = ImageEnhance.Contrast(a).enhance(1.4)
+    cutout = Image.merge("RGBA", (r,g,b,a))
+    bbox = cutout.getbbox()
+    if bbox:
+        cutout = cutout.crop((bbox[0]-2, bbox[1]-2, bbox[2]+2, bbox[3]+2))
+    cutout = ImageEnhance.Sharpness(cutout).enhance(1.2)
+    return cutout
+
 def process_image(img_bytes, preset_key):
     preset=PRESETS[preset_key]
-    img=Image.open(io.BytesIO(img_bytes)).convert("RGBA")
-    cutout=remove(img)
-    cutout=ImageEnhance.Contrast(cutout).enhance(1.1)
-    cutout=ImageEnhance.Sharpness(cutout).enhance(1.3)
-    bbox=cutout.getbbox()
-    if bbox: cutout=cutout.crop(bbox)
+    cutout = clean_cutout(img_bytes)
     max_side=OUTPUT_SIZE-PADDING*2
     cutout.thumbnail((max_side,max_side), Image.LANCZOS)
-    shadow=Image.new("RGBA",cutout.size,(0,0,0,0))
-    mask=cutout.split()[3].filter(ImageFilter.GaussianBlur(20))
-    shadow.paste((0,0,0,180),mask=mask)
+    shadow = Image.new("RGBA", (cutout.width+40, cutout.height+40), (0,0,0,0))
+    alpha = cutout.split()[3]
+    shadow_alpha = alpha.filter(ImageFilter.GaussianBlur(12))
+    shadow.paste((0,0,0,160), (20,20), mask=shadow_alpha)
     bg=create_gradient_bg(OUTPUT_SIZE,preset["top"],preset["bottom"]).convert("RGBA")
     x=(OUTPUT_SIZE-cutout.width)//2
-    y=(OUTPUT_SIZE-cutout.height)//2+20
-    bg.alpha_composite(shadow,(x,y+15))
-    bg.alpha_composite(cutout,(x,y))
+    y=(OUTPUT_SIZE-cutout.height)//2 + 10
+    bg.alpha_composite(shadow, (x-20, y-10))
+    bg.alpha_composite(cutout, (x, y))
     logo=load_logo(preset["logo_opacity"])
     if logo:
-        bg.alpha_composite(logo,(OUTPUT_SIZE-logo.width-60, OUTPUT_SIZE-logo.height-60))
+        bg.alpha_composite(logo,(OUTPUT_SIZE-logo.width-50, OUTPUT_SIZE-logo.height-50))
     out=io.BytesIO()
-    bg.convert("RGB").save(out,format="JPEG",quality=95)
+    bg.convert("RGB").save(out,format="JPEG",quality=96, subsampling=0)
     out.seek(0)
     return out.read()
 
@@ -85,10 +101,7 @@ def order_kb(price=None):
 async def start(update,context):
     uid=update.effective_user.id
     user_preset.setdefault(uid,"dark")
-    await update.message.reply_text(
-        "Sheber бот готов!\n\n/preset -- выбрать стиль\n/price 25000 -- установить цену\nОтправь 1-10 фото альбомом.",
-        reply_markup=preset_kb()
-    )
+    await update.message.reply_text("Sheber бот готов! Отправь фото.", reply_markup=preset_kb())
 
 async def preset_cmd(update,context):
     await update.message.reply_text("Выбери стиль:",reply_markup=preset_kb())
@@ -107,7 +120,7 @@ async def price_cmd(update,context):
     try:
         price=int(context.args[0])
         user_price[update.effective_user.id]=price
-        await update.message.reply_text(f"Цена установлена: {price} ₸")
+        await update.message.reply_text(f"Цена: {price} ₸")
     except:
         await update.message.reply_text("Неверный формат")
 
@@ -116,56 +129,38 @@ async def handle_photo(update,context):
     preset=user_preset.get(uid,"dark")
     price=user_price.get(uid)
     msg=update.message
-
     if msg.media_group_id:
         mgid=msg.media_group_id
         album_buffer.setdefault(mgid,[])
         album_buffer[mgid].append(msg)
         await asyncio.sleep(1.5)
-        if album_buffer[mgid][0].message_id != msg.message_id:
+        if album_buffer[mgid][0].message_id!= msg.message_id:
             return
         photos=album_buffer.pop(mgid)[:10]
-        await msg.reply_text(f"Обрабатываю альбом из {len(photos)} фото...")
+        await msg.reply_text(f"Обрабатываю {len(photos)} фото...")
         for p in photos:
             f=await context.bot.get_file(p.photo[-1].file_id)
             buf=io.BytesIO()
             await f.download_to_memory(buf)
             res=process_image(buf.getvalue(),preset)
-            await context.bot.send_photo(
-                chat_id=msg.chat_id,
-                photo=io.BytesIO(res),
-                caption=f"{PRESETS[preset]['name']}"+(f"\nЦена: {price} ₸" if price else ""),
-                reply_markup=order_kb(price)
-            )
+            await context.bot.send_photo(chat_id=msg.chat_id, photo=io.BytesIO(res),
+                caption=f"{PRESETS[preset]['name']}"+(f"\n{price} ₸" if price else ""), reply_markup=order_kb(price))
         return
-
     await msg.reply_text("Обрабатываю...")
     f=await context.bot.get_file(msg.photo[-1].file_id)
     buf=io.BytesIO()
     await f.download_to_memory(buf)
     res=process_image(buf.getvalue(),preset)
-    await msg.reply_photo(
-        photo=io.BytesIO(res),
-        caption=f"{PRESETS[preset]['name']}"+(f"\nЦена: {price} ₸" if price else ""),
-        reply_markup=order_kb(price)
-    )
+    await msg.reply_photo(photo=io.BytesIO(res),
+        caption=f"{PRESETS[preset]['name']}"+(f"\n{price} ₸" if price else ""), reply_markup=order_kb(price))
 
-async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
-    # Логируем, но не падаем
+async def error_handler(update, context):
     print(f"Ошибка: {context.error}")
 
 def main():
     if not TOKEN:
-        print("Установи TELEGRAM_BOT_TOKEN")
-        return
-    # Стабильный HTTP клиент для Railway
-    request = HTTPXRequest(
-        connection_pool_size=20,
-        connect_timeout=30.0,
-        read_timeout=30.0,
-        write_timeout=30.0,
-        pool_timeout=30.0,
-    )
+        print("Установи TELEGRAM_BOT_TOKEN"); return
+    request = HTTPXRequest(connection_pool_size=20, connect_timeout=30, read_timeout=30, write_timeout=30, pool_timeout=30)
     app = Application.builder().token(TOKEN).request(request).build()
     app.add_handler(CommandHandler("start",start))
     app.add_handler(CommandHandler("preset",preset_cmd))
@@ -174,7 +169,7 @@ def main():
     app.add_handler(MessageHandler(filters.PHOTO,handle_photo))
     app.add_handler(MessageHandler(filters.Document.IMAGE,handle_photo))
     app.add_error_handler(error_handler)
-    print("Sheber bot v3.1 запущен")
+    print("Sheber bot v3.2 запущен")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 if __name__=="__main__":
